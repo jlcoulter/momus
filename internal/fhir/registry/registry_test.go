@@ -160,6 +160,49 @@ func TestRegistryIndexesProfilesByResourceType(t *testing.T) {
 	}
 }
 
+func TestRegistryProfilesForResourcePrefersRootScopeOverDependencyConstraints(t *testing.T) {
+	r := New()
+	// Both profiles constrain the same base resource type ("constraint"
+	// derivation), so the plain constraint-vs-base sort can't tell them
+	// apart. Register the dependency IG's profile first to simulate it
+	// loading before the target IG's own profile.
+	dependencyProfile := &model.StructureDefinition{
+		URL:        "http://example.org/StructureDefinition/au-core-healthcareservice",
+		Type:       "HealthcareService",
+		Derivation: "constraint",
+	}
+	rootProfile := &model.StructureDefinition{
+		URL:        "http://example.org/StructureDefinition/hcpd-healthcareservice",
+		Type:       "HealthcareService",
+		Derivation: "constraint",
+	}
+	r.AddStructureDefinition(dependencyProfile)
+	r.AddStructureDefinition(rootProfile)
+
+	// Without a scope, registration order wins for same-derivation ties.
+	got := r.ProfilesForResource("HealthcareService")
+	if len(got) != 2 || got[0].URL != dependencyProfile.URL {
+		t.Fatalf("unscoped order = %v, want dependency profile first (no scope info to prefer root)", urlsOf(got))
+	}
+
+	// Scoping to the root package's own profile must put it first,
+	// regardless of registration order, since it carries the IG's own
+	// (potentially tighter) constraints.
+	r.SetScope([]string{rootProfile.URL})
+	got = r.ProfilesForResource("HealthcareService")
+	if len(got) != 2 || got[0].URL != rootProfile.URL {
+		t.Fatalf("scoped order = %v, want root profile first", urlsOf(got))
+	}
+}
+
+func urlsOf(sds []*model.StructureDefinition) []string {
+	out := make([]string, len(sds))
+	for i, sd := range sds {
+		out[i] = sd.URL
+	}
+	return out
+}
+
 func TestRegistryIndexesValueSetAndCodeSystem(t *testing.T) {
 	r := New()
 	vs := &model.ValueSet{URL: "http://example.org/ValueSet/vs", Name: "VS"}

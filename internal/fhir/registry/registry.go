@@ -435,7 +435,27 @@ func (r *Registry) ProfilesForResource(resourceType string) []*model.StructureDe
 	profiles := r.profilesByResource[resourceType]
 	out := make([]*model.StructureDefinition, len(profiles))
 	copy(out, profiles)
+	scoped := r.scoped
+	scopedSet := r.scopedStructureDefinitions
 	r.mu.RUnlock()
+	// A profile belonging to the root package under test (e.g. the IG's own
+	// hcpd-healthcareservice) must win over a same-derivation profile
+	// contributed only by a dependency IG (e.g. au-core's or au-base's own
+	// HealthcareService profile). Without this, two profiles can both be
+	// "derivation: constraint" over the base R4 resource, and a merely stable
+	// sort on that one bit leaves their relative order undefined — resolving
+	// against whichever happened to load first, which can silently pick a
+	// dependency IG's looser binding (e.g. the generic AU Base
+	// service-provision-conditions value set) instead of the target IG's own
+	// tighter one (e.g. HCPD's service-provision-code-vs), producing a code
+	// from the wrong code system that the target IG's own validator rejects.
+	inScope := func(sd *model.StructureDefinition) bool {
+		if !scoped || sd == nil {
+			return false
+		}
+		_, ok := scopedSet[sd.URL]
+		return ok
+	}
 	// A constraining profile (e.g. an IG's own hcpd-healthcareservice) declares
 	// more specific obligations than the base resource type definition it
 	// derives from (e.g. R4's generic HealthcareService) — including tighter
@@ -446,6 +466,10 @@ func (r *Registry) ProfilesForResource(resourceType string) []*model.StructureDe
 	// actual one (e.g. generating a code from the base FHIR codesystem instead
 	// of the profile's required AU-specific value set).
 	sort.SliceStable(out, func(i, j int) bool {
+		iScope, jScope := inScope(out[i]), inScope(out[j])
+		if iScope != jScope {
+			return iScope
+		}
 		return out[i].Derivation == "constraint" && out[j].Derivation != "constraint"
 	})
 	return out
