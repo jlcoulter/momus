@@ -291,6 +291,22 @@ func buildSetupBody(resourceType, id string, profileURLs []string, primaryProfil
 // normalisation. Keeping one core means test data, provisioned data, and bulk
 // data cannot drift apart.
 func SynthesizeBody(resourceType, id string, profileURLs []string, primaryProfileURL string, deps []string, reg *registry.Registry, exhaustive bool) map[string]any {
+	body := synthesizeBodyCore(resourceType, id, profileURLs, primaryProfileURL, deps, reg, exhaustive)
+	finalizeGeneratedBody(body)
+	return body
+}
+
+// synthesizeBodyCore runs every synthesis step up to and including coding
+// display normalisation, but leaves the internal fixed-coding markers in
+// place. A caller that still needs to mutate the body afterwards (e.g. a
+// search seed forcing a query value onto an element and then re-normalising
+// codings) must finish its own mutation and call finalizeGeneratedBody itself:
+// stripping the markers any earlier would make a later normalisation pass
+// unable to tell a profile-fixed coding from a generic one, and it would wrongly
+// add back a canonical display onto a coding the profile fixes to system+code
+// only (e.g. Organization's own re-constraint on a nested extension's
+// value[x].coding).
+func synthesizeBodyCore(resourceType, id string, profileURLs []string, primaryProfileURL string, deps []string, reg *registry.Registry, exhaustive bool) map[string]any {
 	body := baseBodyTemplate(resourceType, id, profileURLs, deps, reg, primaryProfileURL)
 	enrichBodyFromProfile(body, primaryProfileURL, reg)
 	if exhaustive {
@@ -304,21 +320,22 @@ func SynthesizeBody(resourceType, id string, profileURLs []string, primaryProfil
 	stripSelfReferences(body, resourceType+"/"+id)
 	normalizeGeneratedPayload(body)
 	normalizeResourceSpecificPayload(body)
-	// Final pass: resolve any coding display that is missing or echoes its code
-	// to the canonical CodeSystem display. This covers every generation path
+	// Resolve any coding display that is missing or echoes its code to the
+	// canonical CodeSystem display. This covers every generation path
 	// (datatype profiles, slice patterns, bound codings), not just slice
 	// constraints, so e.g. an identifier type coding with code "XX" gets the
 	// canonical "Organization identifier" display instead of echoing "XX".
 	normalisePayloadCodingDisplays(body, reg)
-	// Remove the internal fixed-coding markers so they never reach the payload
-	// that is serialised and uploaded.
-	stripFixedCodingMarkers(body)
-	// Drop any Extension that ended up with neither a value[x] nor a nested
-	// sub-extension: such an extension violates ext-1 and is rejected by HAPI.
-	// Simple extensions are populated with a value earlier; complex ones whose
-	// optional sub-slices were not generated are simply omitted.
-	stripEmptyExtensions(body)
 	return body
+}
+
+// finalizeGeneratedBody removes the internal fixed-coding markers so they
+// never reach the payload that is serialised and uploaded, and drops any
+// Extension left with neither a value[x] nor a nested sub-extension (such an
+// extension violates ext-1 and is rejected by HAPI).
+func finalizeGeneratedBody(body map[string]any) {
+	stripFixedCodingMarkers(body)
+	stripEmptyExtensions(body)
 }
 
 // NormalizeGeneratedResource applies the same post-generation normalisation
@@ -1008,7 +1025,24 @@ func applySliceElementConstraint(value map[string]any, slice *model.SliceNode) {
 // coding); without recursion that required value is left as a generic
 // placeholder and the server rejects the resource.
 func applySliceChildConstraints(value map[string]any, child *model.ElementNode, reg *registry.Registry) {
-	if value == nil || child == nil || child.Definition == nil {
+	if value == nil || child == nil {
+		return
+	}
+	if child.Definition == nil {
+		// A choice-type intermediate (e.g. "value[x]") commonly has no element
+		// definition of its own: a profile typically constrains a concrete
+		// descendant directly (e.g. "value[x].coding") rather than "value[x]"
+		// itself. Without this, the nil Definition would abort the walk here,
+		// silently dropping a Fixed/Pattern carried several levels deeper (e.g.
+		// Organization's own re-constraint on
+		// extension:deactivated.extension:deactivatedBy.value[x].coding).
+		// Resolve the already-materialised choice property from the generated
+		// value itself and keep recursing.
+		prop := resolveExistingChoiceProperty(value, child.Name)
+		if prop == "" {
+			return
+		}
+		recurseSliceChildConstraints(value, prop, child, reg)
 		return
 	}
 	def := child.Definition
@@ -1067,14 +1101,55 @@ func recurseSliceChildConstraints(value map[string]any, prop string, child *mode
 	}
 }
 
+// resolveExistingChoiceProperty returns the property already materialised in
+// value for an element name, resolving a choice-type name ("value[x]") to
+// whichever concrete member was actually generated (e.g. "valueCodeableConcept")
+// since no element definition is available to derive the type code from.
+func resolveExistingChoiceProperty(value map[string]any, name string) string {
+	if !strings.HasSuffix(name, "[x]") {
+		if _, ok := value[name]; ok {
+			return name
+		}
+		return ""
+	}
+	prefix := strings.TrimSuffix(name, "[x]")
+	for k := range value {
+		if k != prefix && strings.HasPrefix(k, prefix) {
+			return k
+		}
+	}
+	return ""
+}
+
 // applySliceNodeChildren applies each of node's children's constraints onto the
 // target value, recursing for nested children that carry no direct Fixed/Pattern.
+// It also applies node's own nested slices: a host profile can re-constrain a
+// sub-extension embedded several levels deep more tightly than the extension's
+// standalone definition does (e.g. Organization's own differential adds a
+// fixedCoding on Organization.extension:deactivated.extension:deactivatedBy
+// .value[x].coding that the standalone "deactivated" extension profile, used to
+// generate the base value, never declares). Extension slices discriminate on a
+// fixed "url", so the matching array item is identified by that field.
 func applySliceNodeChildren(value map[string]any, node *model.ElementNode, reg *registry.Registry) {
 	if value == nil || node == nil {
 		return
 	}
 	for _, name := range sortedNodeChildren(node) {
 		applySliceChildConstraints(value, node.Children[name], reg)
+	}
+	url, _ := value["url"].(string)
+	for _, name := range sortedSliceNames(node.Slices) {
+		if url != "" && url != name {
+			continue
+		}
+		slice := node.Slices[name]
+		if slice == nil {
+			continue
+		}
+		applySliceElementConstraint(value, slice)
+		for _, childName := range sortedSliceChildren(slice) {
+			applySliceChildConstraints(value, slice.Children[childName], reg)
+		}
 	}
 }
 
@@ -2355,6 +2430,16 @@ func normalizeReferenceType(value map[string]any, def *model.ElementDefinition, 
 	if value == nil || def == nil {
 		return
 	}
+	if onlyAbstractTargetTypes(def, reg) {
+		// Reference.type is optional; when every target profile the element
+		// declares is abstract (e.g. Provenance.target -> Resource), omit it
+		// rather than writing the concrete subtype we actually reference. Some
+		// validators check Reference.type literally against the declared
+		// target profile list without expanding it to subtypes, rejecting e.g.
+		// "Invalid Resource target type. Found Organization, but expected one
+		// of (Resource)".
+		return
+	}
 	reference, _ := value["reference"].(string)
 	targetType := referenceResourceType(reference)
 	if targetType == "" {
@@ -2365,6 +2450,37 @@ func normalizeReferenceType(value map[string]any, def *model.ElementDefinition, 
 	}
 	// Reference.type must identify a valid target resource type for this reference.
 	value["type"] = targetType
+}
+
+// onlyAbstractTargetTypes reports whether every target profile def declares
+// resolves to an abstract resource type (e.g. "Resource", "DomainResource"),
+// meaning no concrete subtype is singled out as the required target. It
+// returns false when def declares no target profile at all, or when at least
+// one declared target resolves to a concrete type.
+func onlyAbstractTargetTypes(def *model.ElementDefinition, reg *registry.Registry) bool {
+	sawTarget := false
+	checkAll := func(profiles []string) bool {
+		for _, canonical := range profiles {
+			resourceType := resolveTargetResourceType(canonical, reg)
+			if resourceType == "" {
+				continue
+			}
+			sawTarget = true
+			if !isAbstractResourceType(resourceType) {
+				return false
+			}
+		}
+		return true
+	}
+	if !checkAll(def.TargetProfile) {
+		return false
+	}
+	for _, et := range def.Types {
+		if !checkAll(et.TargetProfile) {
+			return false
+		}
+	}
+	return sawTarget
 }
 
 func normalizeGeneratedIdentifier(identifier map[string]any) {
@@ -2715,10 +2831,52 @@ func normalizeHealthcareServiceTypeCoding(body map[string]any) {
 			code = sampleCodeValue(text)
 		}
 		cc["coding"] = []any{map[string]any{
-			"system": "http://example.org/fhir/service-type",
-			"code":   code,
+			"system":  "http://example.org/fhir/service-type",
+			"code":    code,
+			"display": humanizeCode(code),
 		}}
 	}
+}
+
+// humanizeCode turns a hyphen/underscore-separated code (e.g. "service-type")
+// into a readable, sentence-cased display (e.g. "Service type"). It is used
+// when a coding's bound value set and code system are both unresolvable (no
+// canonical display is known anywhere in the registry), so the generator must
+// still supply some non-empty, non-code-echoing display to satisfy a required
+// display element.
+func humanizeCode(code string) string {
+	words := strings.FieldsFunc(code, func(r rune) bool {
+		return r == '-' || r == '_' || r == ' '
+	})
+	if len(words) == 0 {
+		return code
+	}
+	for i, w := range words {
+		words[i] = strings.ToLower(w)
+	}
+	joined := strings.Join(words, " ")
+	return strings.ToUpper(joined[:1]) + joined[1:]
+}
+
+// syntheticCodingDisplay builds a best-effort display for a coding whose code
+// carries no humanizable structure (e.g. a purely numeric SNOMED CT code such
+// as "1120991000168102", pulled verbatim from a package example that itself
+// lacks a display) and whose canonical display is unresolvable anywhere in the
+// registry. humanizeCode(code) is tried first; when it leaves the code
+// unchanged (nothing to humanize), normaliseCoding would otherwise treat it as
+// a meaningless code echo and strip it (dropping a required display), so this
+// falls back to a label derived from the element path instead, which is always
+// distinct from the code.
+func syntheticCodingDisplay(elementPath, code string) string {
+	if humanized := humanizeCode(code); humanized != code {
+		return humanized
+	}
+	segments := strings.Split(elementPath, ".")
+	last := segments[len(segments)-1]
+	if last == "" {
+		return "Unspecified"
+	}
+	return humanizeCode(last)
 }
 
 func ensurePractitionerRoleKnownIdentifier(body map[string]any) {
@@ -2918,13 +3076,13 @@ func firstTargetResourceType(def *model.ElementDefinition, reg *registry.Registr
 		return ""
 	}
 	for _, canonical := range def.TargetProfile {
-		if resourceType := resolveTargetResourceType(canonical, reg); resourceType != "" {
+		if resourceType := resolveTargetResourceType(canonical, reg); resourceType != "" && !isAbstractResourceType(resourceType) {
 			return resourceType
 		}
 	}
 	for _, et := range def.Types {
 		for _, canonical := range et.TargetProfile {
-			if resourceType := resolveTargetResourceType(canonical, reg); resourceType != "" {
+			if resourceType := resolveTargetResourceType(canonical, reg); resourceType != "" && !isAbstractResourceType(resourceType) {
 				return resourceType
 			}
 		}

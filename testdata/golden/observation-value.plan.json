@@ -158,7 +158,7 @@
             "Steps": [
               {
                 "Method": "GET",
-                "URL": "http://momus-golden.invalid/fhir/Observation?subject:zzz=momus-search",
+                "URL": "http://momus-golden.invalid/fhir/Observation?subject:zzz=Organization%2Fmomus-setup-organization",
                 "Headers": {
                   "X-Momus-Requirement-ID": "search|Observation|subject|search-invalid-modifier"
                 },
@@ -218,7 +218,7 @@
             "Steps": [
               {
                 "Method": "GET",
-                "URL": "http://momus-golden.invalid/fhir/Observation?subject=momus-search",
+                "URL": "http://momus-golden.invalid/fhir/Observation?subject=Organization%2Fmomus-setup-organization",
                 "Headers": {
                   "X-Momus-Requirement-ID": "search|Observation|subject|search-multiple-results"
                 },
@@ -278,7 +278,7 @@
             "Steps": [
               {
                 "Method": "GET",
-                "URL": "http://momus-golden.invalid/fhir/Observation?subject=momus-search",
+                "URL": "http://momus-golden.invalid/fhir/Observation?subject=Organization%2Fmomus-setup-organization",
                 "Headers": {
                   "X-Momus-Requirement-ID": "search|Observation|subject|search-valid"
                 },

@@ -185,6 +185,28 @@ func TestSetSpecialLeaf(t *testing.T) {
 	}
 }
 
+// TestSetSpecialLeafBackboneExpression covers the real-world Location "near"
+// SearchParameter, whose expression is "Location.position" (the whole
+// backbone container, not a longitude/latitude leaf). The coordinates must
+// still land under "position", not directly on the resource root.
+func TestSetSpecialLeafBackboneExpression(t *testing.T) {
+	body := map[string]any{}
+	setSpecialLeaf(body, "position", "-33.8688|151.2093")
+	if _, ok := body["latitude"]; ok {
+		t.Fatalf("latitude leaked onto resource root: %v", body)
+	}
+	pos, ok := body["position"].(map[string]any)
+	if !ok {
+		t.Fatalf("position = %v, want map", body["position"])
+	}
+	if pos["latitude"] != -33.8688 {
+		t.Fatalf("latitude = %v, want -33.8688", pos["latitude"])
+	}
+	if pos["longitude"] != 151.2093 {
+		t.Fatalf("longitude = %v, want 151.2093", pos["longitude"])
+	}
+}
+
 func TestSetDateLeaf(t *testing.T) {
 	reg := buildBuilderRegistry()
 	body := map[string]any{}

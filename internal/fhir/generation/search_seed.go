@@ -109,7 +109,12 @@ func buildSearchSeedInstances(
 		if !idSearch {
 			localID = searchSeedID(req, i)
 		}
-		body := buildSetupBody(
+		// Use the unfinalized body core (not buildSetupBody/SynthesizeBody):
+		// finalizing strips the internal fixed-coding markers, and the
+		// re-normalisation below needs them to still tell a profile-fixed coding
+		// apart from a generic one. finalizeGeneratedBody runs once, at the end,
+		// after that re-normalisation.
+		body := synthesizeBodyCore(
 			req.ResourceType,
 			localID,
 			setupProfiles,
@@ -120,7 +125,7 @@ func buildSearchSeedInstances(
 		)
 		matched := true
 		for _, sp := range params {
-			if !applySearchMatch(body, req.ResourceType, sp, values[sp.Code], options.Registry) {
+			if !applySearchMatch(body, req.ResourceType, sp, values[sp.Code], setupPrimaryProfile, options.Registry) {
 				matched = false
 				break
 			}
@@ -128,12 +133,30 @@ func buildSearchSeedInstances(
 		if !matched {
 			return nil
 		}
+		// A search match can force a value onto an element the base synthesis
+		// left absent (e.g. an optional BackboneElement like Provenance.entity,
+		// matched via Provenance.entity.what), creating it as a bare object that
+		// carries only the matched leaf. Repair just the container(s) each match
+		// touched: fill in that container's own required siblings (e.g.
+		// entity.role) and, when the profile allows multiple, reshape it into an
+		// array. This is scoped to the touched containers only, so it never
+		// re-touches (and risks regenerating) unrelated, already-correct parts of
+		// the body.
+		for _, sp := range params {
+			if sp.Code == "_id" {
+				continue
+			}
+			elementPath := searchElementPath(sp.Expression, req.ResourceType)
+			repairSearchContainerCardinality(body, req.ResourceType, elementPath, setupPrimaryProfile, options.Registry)
+		}
 		// Re-resolve coding displays: overwriting a search value resets the coding
 		// (dropping its display), but a profile may require a display on the very
 		// element the search writes (e.g. HealthcareService.type.coding.display).
 		// Normalising after the match restores the canonical display so the seed
-		// still validates.
+		// still validates. This must run before finalizeGeneratedBody so it can
+		// still see the fixed-coding markers synthesizeBodyCore left in place.
 		normalisePayloadCodingDisplays(body, options.Registry)
+		finalizeGeneratedBody(body)
 		out = append(out, &model.ResourceInstance{
 			LocalID:      localID,
 			ResourceType: req.ResourceType,
@@ -169,11 +192,15 @@ func searchSeedID(req coverage.CoverageRequirement, index int) string {
 
 // applySearchMatch sets the search value on the element(s) the search parameter
 // points to in body, returning false when the value cannot be placed validly.
+// profileURL is the resource's resolved profile, used to detect when the
+// targeted element carries a required slice that forcing a value must not
+// disturb.
 func applySearchMatch(
 	body map[string]any,
 	resourceType string,
 	sp *model.SearchParameter,
 	value string,
+	profileURL string,
 	reg *registry.Registry,
 ) bool {
 	if sp.Code == "_id" {
@@ -218,9 +245,19 @@ func applySearchMatch(
 		// collapsing a repeatable element's array to an object. When the element
 		// is bound to a value set, keep the coding's system aligned with the code
 		// so a required binding is satisfied rather than shipping a system-less
-		// coding the server rejects.
+		// coding the server rejects. When the same binding also requires a
+		// display, restore the canonical one so overwriting the code doesn't
+		// leave a required display missing; when no canonical display is known
+		// anywhere in the registry (e.g. an external terminology like SNOMED
+		// CT-AU whose codes aren't locally indexed), fall back to a humanized
+		// form of the code itself, mirroring what base generation does in the
+		// same situation (see normalizeHealthcareServiceTypeCoding).
 		system := boundCodingSystem(resourceType, elementPath, reg)
-		setSearchCodeValue(body, elementPath, value, typeCode, repeatable, system)
+		display := boundCodingDisplay(resourceType, elementPath, reg)
+		if display == "" {
+			display = syntheticCodingDisplay(elementPath, value)
+		}
+		setSearchCodeValue(body, elementPath, value, typeCode, repeatable, system, display)
 		return true
 	case "HumanName":
 		// A string search on HumanName matches the text/family tokens; ensure the
@@ -231,15 +268,15 @@ func applySearchMatch(
 		// A token search on an Identifier matches its `value` member (and a
 		// type/system search may match those). Force the value onto the first
 		// identifier so the search seed carries the query value.
-		setFieldLeafForce(body, elementPath, "value", value)
+		setFieldLeafForce(body, resourceType, elementPath, profileURL, "value", value, reg)
 		return true
 	case "ContactPoint":
 		// A token search on a ContactPoint matches its `value` (telecom number/
 		// address) and `system`. Force the value onto the first contact point.
-		setFieldLeafForce(body, elementPath, "value", value)
+		setFieldLeafForce(body, resourceType, elementPath, profileURL, "value", value, reg)
 		return true
 	case "Address":
-		setAddressLeaf(body, elementPath, value)
+		setAddressLeaf(body, resourceType, elementPath, profileURL, value, reg)
 		return true
 	case "boolean":
 		setPathLeafBoolean(body, elementPath, value)
@@ -613,6 +650,55 @@ func containerForPath(body map[string]any, path string) (map[string]any, string)
 	return cur, leaf
 }
 
+// repairSearchContainerCardinality fixes the shape of the container a search
+// match may have freshly created at elementPath: it wraps a bare object into an
+// array when the profile allows multiple, and fills in required children (e.g.
+// Provenance.entity.role) that a leaf-only write never populated. It only
+// touches the exact container the search targeted (one level up from the
+// matched leaf), leaving the rest of the body untouched. It resolves the
+// container against profileURL specifically (rather than any profile
+// registered for resourceType) so a profile-specific constraint such as a
+// patternCode is honoured instead of a looser constraint from an unrelated
+// profile that happens to share the element path.
+func repairSearchContainerCardinality(body map[string]any, resourceType, elementPath, profileURL string, reg *registry.Registry) {
+	if reg == nil || elementPath == "" || profileURL == "" {
+		return
+	}
+	segs := strings.Split(elementPath, ".")
+	if len(segs) < 2 {
+		// A top-level leaf has no container to repair.
+		return
+	}
+	containerPath := strings.Join(segs[:len(segs)-1], ".")
+	resolved, err := reg.ResolveProfile(profileURL)
+	if err != nil || resolved == nil {
+		return
+	}
+	node, ok := resolved.Elements[resourceType+"."+containerPath]
+	if !ok || node == nil || node.Definition == nil {
+		return
+	}
+	cur, field := containerForPath(body, containerPath)
+	raw, exists := cur[field]
+	if !exists {
+		return
+	}
+	if m, ok := raw.(map[string]any); ok {
+		populateRequiredChildren(m, node, reg)
+		if elementAllowsMultiple(node.Definition) {
+			cur[field] = []any{m}
+		}
+		return
+	}
+	if arr, ok := raw.([]any); ok {
+		for _, item := range arr {
+			if itemMap, ok := item.(map[string]any); ok {
+				populateRequiredChildren(itemMap, node, reg)
+			}
+		}
+	}
+}
+
 // setNameLeaf places the search value on a HumanName (which FHIR string search
 // indexes via family/text) so the search can match it.
 func setNameLeaf(body map[string]any, path string, value string) {
@@ -637,8 +723,8 @@ func setNameLeaf(body map[string]any, path string, value string) {
 
 // setAddressLeaf places the search value on an Address's text so string search
 // can match it. The value is forced so the seed always matches the query.
-func setAddressLeaf(body map[string]any, path string, value string) {
-	setFieldLeafForce(body, path, "text", value)
+func setAddressLeaf(body map[string]any, resourceType, path, profileURL, value string, reg *registry.Registry) {
+	setFieldLeafForce(body, resourceType, path, profileURL, "text", value, reg)
 }
 
 // boundCodingSystem returns the code-system URL for a token-search element that
@@ -649,12 +735,46 @@ func boundCodingSystem(resourceType, elementPath string, reg *registry.Registry)
 	if reg == nil {
 		return ""
 	}
-	def, ok := searchElementDefinition(resourceType, elementPath, reg)
-	if !ok || def == nil {
+	node, ok := searchElementNode(resourceType, elementPath, reg)
+	if !ok || node == nil || node.Definition == nil {
 		return ""
 	}
-	if bound, ok := resolveBoundCoding(def, reg); ok {
+	if bound, ok := resolveBoundCoding(node.Definition, reg); ok {
 		return bound.System
+	}
+	// The element's own bound value set may not be resolvable locally; fall
+	// back to the richer node-based resolution (which also tries the
+	// package's own example instances) so the system matches whatever code
+	// SearchAcceptValue resolved the same way.
+	if bound, ok := resolveBoundCodingForNode(node, reg); ok {
+		return bound.System
+	}
+	return ""
+}
+
+// boundCodingDisplay returns the canonical display for a token-search element's
+// bound value set, resolved the same way SearchAcceptValue chose the search
+// value itself (resolveBoundCoding, falling back to the richer node-based
+// resolution). This lets a search match restore the display a required
+// binding needs (e.g. PractitionerRole.code.coding.display) even when the
+// bound value set's codes come from an external terminology (e.g. SNOMED
+// CT-AU) that isn't locally indexed as a CodeSystem, so a plain CodeSystem
+// concept lookup would otherwise find nothing.
+func boundCodingDisplay(resourceType, elementPath string, reg *registry.Registry) string {
+	if reg == nil {
+		return ""
+	}
+	node, ok := searchElementNode(resourceType, elementPath, reg)
+	if !ok || node == nil {
+		return ""
+	}
+	if node.Definition != nil {
+		if bound, ok := resolveBoundCoding(node.Definition, reg); ok {
+			return bound.Display
+		}
+	}
+	if bound, ok := resolveBoundCodingForNode(node, reg); ok {
+		return bound.Display
 	}
 	return ""
 }
@@ -664,7 +784,8 @@ func boundCodingSystem(resourceType, elementPath string, reg *registry.Registry)
 // member), and a CodeableConcept (its first coding's `code`). It never adds an
 // illegal property such as `coding` on a Coding, and it keeps repeatable
 // elements as arrays. system (when non-empty) is applied to the coding so a
-// required-bound element keeps a valid system/code pair.
+// required-bound element keeps a valid system/code pair, and display (when
+// non-empty) restores the canonical display a required binding needs.
 func setSearchCodeValue(
 	body map[string]any,
 	path string,
@@ -672,6 +793,7 @@ func setSearchCodeValue(
 	typeCode string,
 	repeatable bool,
 	system string,
+	display string,
 ) {
 	cur, field := containerForPath(body, path)
 	if typeCode == "code" {
@@ -702,14 +824,14 @@ func setSearchCodeValue(
 	if !ok {
 		switch typeCode {
 		case "CodeableConcept":
-			single := map[string]any{"coding": []any{codingForSearchValue(value, system)}}
+			single := map[string]any{"coding": []any{codingForSearchValue(value, system, display)}}
 			if repeatable {
 				cur[field] = []any{single}
 			} else {
 				cur[field] = single
 			}
 		case "Coding":
-			cur[field] = codingForSearchValue(value, system)
+			cur[field] = codingForSearchValue(value, system, display)
 		default:
 			// A primitive code: set the scalar.
 			cur[field] = value
@@ -719,54 +841,58 @@ func setSearchCodeValue(
 	switch v := raw.(type) {
 	case map[string]any:
 		if _, hasCode := v["code"]; hasCode {
-			resetCodingForSearchValue(v, nil, value, system)
+			resetCodingForSearchValue(v, nil, value, system, display)
 			return
 		}
 		if coding, ok := v["coding"].([]any); ok && len(coding) > 0 {
 			if first, ok := coding[0].(map[string]any); ok {
-				resetCodingForSearchValue(first, v, value, system)
+				resetCodingForSearchValue(first, v, value, system, display)
 				return
 			}
-			coding[0] = codingForSearchValue(value, system)
+			coding[0] = codingForSearchValue(value, system, display)
 			return
 		}
-		resetCodingForSearchValue(v, nil, value, system)
+		resetCodingForSearchValue(v, nil, value, system, display)
 	case []any:
 		if len(v) == 0 {
-			cur[field] = []any{map[string]any{"code": value}}
+			cur[field] = []any{codingForSearchValue(value, system, display)}
 			return
 		}
 		first, ok := v[0].(map[string]any)
 		if !ok {
-			v[0] = map[string]any{"code": value}
+			v[0] = codingForSearchValue(value, system, display)
 			return
 		}
 		if _, hasCode := first["code"]; hasCode {
-			resetCodingForSearchValue(first, nil, value, system)
+			resetCodingForSearchValue(first, nil, value, system, display)
 			return
 		}
 		if coding, ok := first["coding"].([]any); ok && len(coding) > 0 {
 			if c, ok := coding[0].(map[string]any); ok {
-				resetCodingForSearchValue(c, first, value, system)
+				resetCodingForSearchValue(c, first, value, system, display)
 				return
 			}
-			coding[0] = codingForSearchValue(value, system)
+			coding[0] = codingForSearchValue(value, system, display)
 			return
 		}
-		resetCodingForSearchValue(first, nil, value, system)
+		resetCodingForSearchValue(first, nil, value, system, display)
 	case string:
 		cur[field] = value
 	default:
-		cur[field] = map[string]any{"code": value}
+		cur[field] = codingForSearchValue(value, system, display)
 	}
 }
 
 // codingForSearchValue builds a coding map for a token search value, carrying the
-// resolved system (when known) so a required-bound element stays valid.
-func codingForSearchValue(value, system string) map[string]any {
+// resolved system (when known) so a required-bound element stays valid, and the
+// resolved display (when known) so a required display binding stays valid.
+func codingForSearchValue(value, system, display string) map[string]any {
 	coding := map[string]any{"code": value}
 	if system != "" {
 		coding["system"] = system
+	}
+	if display != "" {
+		coding["display"] = display
 	}
 	return coding
 }
@@ -778,12 +904,15 @@ func codingForSearchValue(value, system string) map[string]any {
 // aligning the system so a required value-set binding validates: e.g. a search
 // value overwriting only the code once left a stale system+display from a
 // different concept (connectionType "dicom-wado-rs" with the smd-interfaces
-// system), which servers reject as an unknown code.
+// system), which servers reject as an unknown code. display, when known, is set
+// so a required display binding (e.g. PractitionerRole.code.coding.display)
+// still validates after the overwrite.
 func resetCodingForSearchValue(
 	coding map[string]any,
 	owner map[string]any,
 	value string,
 	system string,
+	display string,
 ) {
 	coding["code"] = value
 	delete(coding, "display")
@@ -792,38 +921,72 @@ func resetCodingForSearchValue(
 	} else {
 		delete(coding, "system")
 	}
+	if display != "" {
+		coding["display"] = display
+	}
 	if owner != nil {
 		delete(owner, "text")
 	}
 }
 
-// setFieldLeafForce sets a string leaf property on the first element of a field,
-// overwriting an existing value. Search seeds call this so the query value
-// always appears on the element the search filters, even when the generated
-// payload already populated the field with a different value.
-func setFieldLeafForce(body map[string]any, path, leaf, value string) {
+// setFieldLeafForce sets a string leaf property on a field carrying the search
+// value. Search seeds call this so the query value always appears on the
+// element the search filters, even when the generated payload already
+// populated the field with a different value. Overwriting the first array
+// entry is only safe when it is not load-bearing for a required slice (e.g.
+// Organization.identifier:abn, which must keep its own slice-specific,
+// invariant-checked format such as an 11-digit ABN); when the element
+// declares a required slice and its Max cardinality leaves room, a fresh,
+// non-sliced entry is appended instead so every required slice member is left
+// untouched.
+func setFieldLeafForce(body map[string]any, resourceType, path, profileURL, leaf, value string, reg *registry.Registry) {
 	cur, field := containerForPath(body, path)
 	raw, ok := cur[field]
 	if !ok {
 		cur[field] = []any{map[string]any{leaf: value}}
 		return
 	}
-	if arr, ok := raw.([]any); ok {
-		if len(arr) == 0 {
-			cur[field] = []any{map[string]any{leaf: value}}
-			return
+	arr, ok := raw.([]any)
+	if !ok {
+		if m, ok := raw.(map[string]any); ok {
+			m[leaf] = value
 		}
-		first, ok := arr[0].(map[string]any)
-		if !ok {
-			arr[0] = map[string]any{leaf: value}
-			return
-		}
-		first[leaf] = value
 		return
 	}
-	if m, ok := raw.(map[string]any); ok {
-		m[leaf] = value
+	if len(arr) == 0 {
+		cur[field] = []any{map[string]any{leaf: value}}
+		return
 	}
+	if appendInsteadOfOverwrite(resourceType, path, profileURL, reg, len(arr)) {
+		cur[field] = append(arr, map[string]any{leaf: value})
+		return
+	}
+	first, ok := arr[0].(map[string]any)
+	if !ok {
+		arr[0] = map[string]any{leaf: value}
+		return
+	}
+	first[leaf] = value
+}
+
+// appendInsteadOfOverwrite reports whether a search match should append a new
+// array entry rather than overwrite the first one, because the container
+// element declares a required slice (whose content must not be disturbed by a
+// forced search value) and its Max cardinality leaves room for one more entry.
+func appendInsteadOfOverwrite(resourceType, path, profileURL string, reg *registry.Registry, currentLen int) bool {
+	if reg == nil || profileURL == "" {
+		return false
+	}
+	resolved, err := reg.ResolveProfile(profileURL)
+	if err != nil || resolved == nil {
+		return false
+	}
+	node, ok := resolved.Elements[resourceType+"."+path]
+	if !ok || node == nil || node.Definition == nil || !hasRequiredSlices(node) {
+		return false
+	}
+	max := maxCardinality(node.Definition)
+	return max < 0 || currentLen < max
 }
 
 // setPathLeafBoolean sets a boolean value at a dotted element path, parsing the
@@ -928,7 +1091,11 @@ func applyCompositeMatch(
 		switch typeCode {
 		case "code", "Coding", "CodeableConcept":
 			system := boundCodingSystem(resourceType, path, reg)
-			setSearchCodeValue(body, path, part, typeCode, false, system)
+			display := boundCodingDisplay(resourceType, path, reg)
+			if display == "" {
+				display = syntheticCodingDisplay(path, part)
+			}
+			setSearchCodeValue(body, path, part, typeCode, false, system, display)
 		case "Quantity":
 			setQuantityLeaf(body, path, part)
 		case "boolean":
@@ -960,8 +1127,11 @@ func compositePaths(expression string) []string {
 
 // setSpecialLeaf places geographic coordinates from a special (near) search
 // value "lat|long" (or "lat|long|distance") on the Location's position. The
-// element path resolves to the longitude/latitude leaves; we set both from the
-// value's leading two coordinate parts.
+// near SearchParameter's own expression names the whole backbone container
+// ("Location.position", not a longitude/latitude leaf), so path is usually
+// just "position"; a leaf-qualified path is also tolerated by dropping the
+// trailing coordinate segment before descending, so either form lands the
+// coordinates on the container itself rather than the resource root.
 func setSpecialLeaf(body map[string]any, path, value string) {
 	parts := strings.Split(value, "|")
 	lat, lng := "", ""
@@ -971,10 +1141,14 @@ func setSpecialLeaf(body map[string]any, path, value string) {
 	if len(parts) > 0 {
 		lat = strings.TrimSpace(parts[0])
 	}
-	// The expression is "position.longitude | position.latitude" (or vice
-	// versa). We resolve the parent container of the longitude path and set both
-	// latitude and longitude on it.
-	cur, _ := containerForPath(body, path)
+	segs := strings.Split(path, ".")
+	if n := len(segs); n > 0 && (segs[n-1] == "longitude" || segs[n-1] == "latitude") {
+		segs = segs[:n-1]
+	}
+	cur := body
+	for _, seg := range segs {
+		cur = descendContainer(cur, seg)
+	}
 	if lng != "" {
 		if f, err := strconv.ParseFloat(lng, 64); err == nil {
 			cur["longitude"] = f

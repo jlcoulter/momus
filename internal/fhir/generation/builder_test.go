@@ -128,24 +128,27 @@ func TestCompositeAcceptValue(t *testing.T) {
 
 func TestElementSearchValue(t *testing.T) {
 	reg := buildBuilderRegistry()
+	asNode := func(def *model.ElementDefinition) *model.ElementNode {
+		return &model.ElementNode{Path: def.Path, Definition: def}
+	}
 	// A boolean element.
 	def := &model.ElementDefinition{Path: "Patient.active", Types: []model.ElementType{{Code: "boolean"}}}
-	if got := elementSearchValue(def, reg); got != "true" {
+	if got := elementSearchValue(asNode(def), reg); got != "true" {
 		t.Fatalf("boolean elementSearchValue = %q, want true", got)
 	}
 	// A date element.
 	def = &model.ElementDefinition{Path: "Patient.birthDate", Types: []model.ElementType{{Code: "date"}}}
-	if got := elementSearchValue(def, reg); got != "2024-01-01" {
+	if got := elementSearchValue(asNode(def), reg); got != "2024-01-01" {
 		t.Fatalf("date elementSearchValue = %q, want 2024-01-01", got)
 	}
 	// A Quantity element.
 	def = &model.ElementDefinition{Path: "Observation.value", Types: []model.ElementType{{Code: "Quantity"}}}
-	if got := elementSearchValue(def, reg); got != "123.45|http://unitsofmeasure.org|mmol" {
+	if got := elementSearchValue(asNode(def), reg); got != "123.45|http://unitsofmeasure.org|mmol" {
 		t.Fatalf("Quantity elementSearchValue = %q", got)
 	}
 	// An unknown type falls back.
 	def = &model.ElementDefinition{Path: "x.y", Types: []model.ElementType{{Code: "Attachment"}}}
-	if got := elementSearchValue(def, reg); got != "momus-search" {
+	if got := elementSearchValue(asNode(def), reg); got != "momus-search" {
 		t.Fatalf("unknown elementSearchValue = %q", got)
 	}
 	// A code element with a bound coding resolves to the bound code.
@@ -154,12 +157,12 @@ func TestElementSearchValue(t *testing.T) {
 		System: "http://hl7.org/fhir/administrative-gender", Concepts: []model.ConceptReference{{Code: "male"}},
 	}}})
 	def = &model.ElementDefinition{Path: "Patient.gender", Types: []model.ElementType{{Code: "code"}}, Binding: &model.Binding{Strength: "required", ValueSet: "http://example.org/ValueSet/gender"}}
-	if got := elementSearchValue(def, boundReg); got != "male" {
+	if got := elementSearchValue(asNode(def), boundReg); got != "male" {
 		t.Fatalf("bound code elementSearchValue = %q, want male", got)
 	}
 	// A code type without a resolvable binding falls back.
 	def = &model.ElementDefinition{Path: "x.y", Types: []model.ElementType{{Code: "code"}}}
-	if got := elementSearchValue(def, reg); got != "momus-search" {
+	if got := elementSearchValue(asNode(def), reg); got != "momus-search" {
 		t.Fatalf("unbound code elementSearchValue = %q", got)
 	}
 }

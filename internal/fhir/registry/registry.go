@@ -5,6 +5,7 @@ package registry
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
@@ -431,10 +432,22 @@ func (r *Registry) SearchParameters() []*model.SearchParameter {
 // type.
 func (r *Registry) ProfilesForResource(resourceType string) []*model.StructureDefinition {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	profiles := r.profilesByResource[resourceType]
 	out := make([]*model.StructureDefinition, len(profiles))
 	copy(out, profiles)
+	r.mu.RUnlock()
+	// A constraining profile (e.g. an IG's own hcpd-healthcareservice) declares
+	// more specific obligations than the base resource type definition it
+	// derives from (e.g. R4's generic HealthcareService) — including tighter
+	// required bindings where the base only offers an "example"-strength one.
+	// Callers that walk this list to resolve an element's binding or example
+	// data must see constraining profiles first, or they can silently resolve
+	// against the base definition's much weaker constraint instead of the IG's
+	// actual one (e.g. generating a code from the base FHIR codesystem instead
+	// of the profile's required AU-specific value set).
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Derivation == "constraint" && out[j].Derivation != "constraint"
+	})
 	return out
 }
 

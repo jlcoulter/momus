@@ -11,6 +11,96 @@ import (
 	"github.com/jlcoulter/momus/internal/fhir/registry"
 )
 
+// TestBuildSetupDatasetSearchSeedRepairsForcedContainerCardinality covers a
+// search match that targets a grandchild of an optional, repeatable
+// BackboneElement the base synthesis left absent (e.g. Provenance.entity,
+// matched via Provenance.entity.what). Forcing the match value must not leave
+// the container as a bare object (it must be wrapped in an array, since the
+// element's Max is "*") nor missing its own required sibling (entity.role),
+// and that sibling must honour the element's patternCode rather than a
+// generic placeholder.
+func TestBuildSetupDatasetSearchSeedRepairsForcedContainerCardinality(t *testing.T) {
+	reg := registry.New()
+	reg.AddStructureDefinition(
+		&model.StructureDefinition{
+			URL:  "http://example.org/StructureDefinition/provenance",
+			Type: "Provenance",
+			Elements: []model.ElementDefinition{
+				{Path: "Provenance", Min: 0, Max: "*"},
+				{Path: "Provenance.entity", Min: 0, Max: "*", Types: []model.ElementType{{Code: "BackboneElement"}}},
+				{
+					Path:  "Provenance.entity.what",
+					Min:   1,
+					Max:   "1",
+					Types: []model.ElementType{{Code: "Reference", TargetProfile: []string{"http://hl7.org/fhir/StructureDefinition/Resource"}}},
+				},
+				{
+					Path:    "Provenance.entity.role",
+					Min:     1,
+					Max:     "1",
+					Types:   []model.ElementType{{Code: "code"}},
+					Pattern: "source",
+				},
+			},
+		},
+	)
+	reg.AddSearchParameter(
+		&model.SearchParameter{
+			URL:        "http://hl7.org/fhir/SearchParameter/Provenance-entity",
+			Name:       "entity",
+			Code:       "entity",
+			Base:       []string{"Provenance"},
+			Type:       "reference",
+			Expression: "Provenance.entity.what",
+		},
+	)
+
+	plan := &coverage.CoveragePlan{Requirements: []coverage.CoverageRequirement{
+		{
+			ID:           "search|Provenance|entity|search-valid",
+			ResourceType: "Provenance",
+			ProfileURL:   "http://example.org/StructureDefinition/provenance",
+			Domain:       coverage.CoverageDomainSearch,
+			Variant:      coverage.CoverageVariantSearchValid,
+			SearchCode:   "entity",
+		},
+	}}
+	opts := BuildOptions{BaseURL: "http://localhost:8080/fhir", Registry: reg}
+
+	ds, err := BuildSetupDataset(plan, opts)
+	if err != nil {
+		t.Fatalf("BuildSetupDataset returned error: %v", err)
+	}
+
+	var seed *model.ResourceInstance
+	for _, inst := range ds.Resources {
+		if inst.ResourceType == "Provenance" {
+			seed = inst
+		}
+	}
+	if seed == nil {
+		t.Fatal("expected a Provenance search seed resource")
+	}
+
+	entity, ok := seed.Resource["entity"].([]any)
+	if !ok {
+		t.Fatalf("entity = %T %v, want []any (Provenance.entity allows multiple)", seed.Resource["entity"], seed.Resource["entity"])
+	}
+	if len(entity) != 1 {
+		t.Fatalf("entity = %v, want exactly one element", entity)
+	}
+	first, ok := entity[0].(map[string]any)
+	if !ok {
+		t.Fatalf("entity[0] = %T, want map[string]any", entity[0])
+	}
+	if _, hasWhat := first["what"]; !hasWhat {
+		t.Fatalf("entity[0] missing matched 'what', got %v", first)
+	}
+	if role, ok := first["role"]; !ok || role != "source" {
+		t.Fatalf("entity[0].role = %v, want required patternCode value \"source\"", first["role"])
+	}
+}
+
 func TestBuildSetupDatasetAddsSearchMatchSeed(t *testing.T) {
 	reg := registry.New()
 	reg.AddStructureDefinition(
@@ -826,7 +916,7 @@ func TestApplySearchMatchBranchCoverage(t *testing.T) {
 	for _, c := range cases {
 		sp := &model.SearchParameter{Code: c.code, Type: c.typ, Expression: c.expr}
 		body := map[string]any{}
-		if ok := applySearchMatch(body, "Patient", sp, c.want, reg); !ok {
+		if ok := applySearchMatch(body, "Patient", sp, c.want, "", reg); !ok {
 			t.Errorf("applySearchMatch(%s) = false, want true", c.code)
 			continue
 		}
@@ -878,6 +968,7 @@ func TestApplySearchMatchSpecialDateComposite(t *testing.T) {
 		"Location",
 		&model.SearchParameter{Code: "near", Type: "special", Expression: "position.longitude"},
 		"-33.8688|151.2093",
+		"",
 		reg,
 	)
 	if !ok || body["position"] == nil {
@@ -890,6 +981,7 @@ func TestApplySearchMatchSpecialDateComposite(t *testing.T) {
 		"Location",
 		&model.SearchParameter{Code: "recorded", Type: "date", Expression: "Location.recorded"},
 		"2024-01-01",
+		"",
 		reg,
 	)
 	if !ok {
@@ -964,7 +1056,7 @@ func TestSetSearchCodeValueClearsStaleSystemDisplay(t *testing.T) {
 			"display": "Sealed Immediate Message Delivery",
 		},
 	}
-	setSearchCodeValue(body, "connectionType", "dicom-wado-rs", "Coding", false, "")
+	setSearchCodeValue(body, "connectionType", "dicom-wado-rs", "Coding", false, "", "")
 	ct, ok := body["connectionType"].(map[string]any)
 	if !ok {
 		t.Fatalf("expected connectionType map, got %T", body["connectionType"])
@@ -988,7 +1080,7 @@ func TestSetSearchCodeValueClearsStaleSystemDisplay(t *testing.T) {
 			"text": "Old",
 		},
 	}
-	setSearchCodeValue(concept, "type", "new", "CodeableConcept", false, "")
+	setSearchCodeValue(concept, "type", "new", "CodeableConcept", false, "", "")
 	typ, ok := concept["type"].(map[string]any)
 	if !ok {
 		t.Fatalf("expected type map, got %T", concept["type"])
@@ -1022,20 +1114,20 @@ func TestSetSearchCodeValueClearsStaleSystemDisplay(t *testing.T) {
 func TestSetSearchCodeValueCodingArrayNonMap(t *testing.T) {
 	// A map with a coding array whose first element is not a map.
 	body := map[string]any{"type": map[string]any{"coding": []any{"not-a-map"}}}
-	setSearchCodeValue(body, "type", "new", "CodeableConcept", false, "")
+	setSearchCodeValue(body, "type", "new", "CodeableConcept", false, "", "")
 	codings := body["type"].(map[string]any)["coding"].([]any)
 	if codings[0].(map[string]any)["code"] != "new" {
 		t.Fatalf("non-map coding array = %v", codings[0])
 	}
 	// An array whose first element is not a map.
 	body = map[string]any{"type": []any{"not-a-map"}}
-	setSearchCodeValue(body, "type", "new", "CodeableConcept", false, "")
+	setSearchCodeValue(body, "type", "new", "CodeableConcept", false, "", "")
 	if body["type"].([]any)[0].(map[string]any)["code"] != "new" {
 		t.Fatalf("non-map array element = %v", body["type"])
 	}
 	// An array of codings where the first coding is not a map.
 	body = map[string]any{"type": []any{map[string]any{"coding": []any{"not-a-map"}}}}
-	setSearchCodeValue(body, "type", "new", "CodeableConcept", false, "")
+	setSearchCodeValue(body, "type", "new", "CodeableConcept", false, "", "")
 	inner := body["type"].([]any)[0].(map[string]any)["coding"].([]any)
 	if inner[0].(map[string]any)["code"] != "new" {
 		t.Fatalf("array non-map coding = %v", inner[0])
@@ -1049,7 +1141,7 @@ func TestSetSearchCodeValueDefaultBranches(t *testing.T) {
 			map[string]any{"coding": []any{map[string]any{"code": "old", "system": "old"}}},
 		},
 	}
-	setSearchCodeValue(body, "type", "new", "CodeableConcept", false, "")
+	setSearchCodeValue(body, "type", "new", "CodeableConcept", false, "", "")
 	codings := body["type"].([]any)[0].(map[string]any)["coding"].([]any)
 	first := codings[0].(map[string]any)
 	if first["code"] != "new" {
@@ -1057,20 +1149,20 @@ func TestSetSearchCodeValueDefaultBranches(t *testing.T) {
 	}
 	// An existing map with a coding array whose first element is not a map.
 	body = map[string]any{"type": map[string]any{"coding": []any{"not-a-map"}}}
-	setSearchCodeValue(body, "type", "new", "CodeableConcept", false, "")
+	setSearchCodeValue(body, "type", "new", "CodeableConcept", false, "", "")
 	codings = body["type"].(map[string]any)["coding"].([]any)
 	if codings[0].(map[string]any)["code"] != "new" {
 		t.Fatalf("non-map coding replaced = %v", codings[0])
 	}
 	// An existing string field.
 	body = map[string]any{"status": "old"}
-	setSearchCodeValue(body, "status", "new", "code", false, "")
+	setSearchCodeValue(body, "status", "new", "code", false, "", "")
 	if body["status"] != "new" {
 		t.Fatalf("string field = %v", body["status"])
 	}
 	// A non-map, non-string default (e.g. a number) is replaced with a coding map.
 	body = map[string]any{"status": float64(5)}
-	setSearchCodeValue(body, "status", "new", "Coding", false, "")
+	setSearchCodeValue(body, "status", "new", "Coding", false, "", "")
 	if body["status"].(map[string]any)["code"] != "new" {
 		t.Fatalf("default branch = %v", body["status"])
 	}
@@ -1122,6 +1214,7 @@ func TestSetSearchCodeValueKeepsResolvedSystem(t *testing.T) {
 		"CodeableConcept",
 		true,
 		"http://digitalhealth.gov.au/fhir/hcpd/CodeSystem/service-provision-cs",
+		"",
 	)
 	arr := body["serviceProvisionCode"].([]any)
 	cc := arr[0].(map[string]any)
@@ -1148,6 +1241,7 @@ func TestSetSearchCodeValueKeepsResolvedSystem(t *testing.T) {
 		"Coding",
 		false,
 		"http://hl7.org/fhir/ValueSet/endpoint-connection-type",
+		"",
 	)
 	ct := existing["connectionType"].(map[string]any)
 	if ct["code"] != "dicom-wado-rs" {
@@ -1164,43 +1258,43 @@ func TestSetSearchCodeValueKeepsResolvedSystem(t *testing.T) {
 func TestSetSearchCodeValueBranches(t *testing.T) {
 	// Primitive repeatable code, absent.
 	body := map[string]any{}
-	setSearchCodeValue(body, "status", "active", "code", true, "")
+	setSearchCodeValue(body, "status", "active", "code", true, "", "")
 	if got := body["status"].([]any)[0]; got != "active" {
 		t.Fatalf("repeatable code = %v", got)
 	}
 	// Primitive non-repeatable code.
 	body = map[string]any{}
-	setSearchCodeValue(body, "status", "active", "code", false, "")
+	setSearchCodeValue(body, "status", "active", "code", false, "", "")
 	if body["status"] != "active" {
 		t.Fatalf("non-repeatable code = %v", body["status"])
 	}
 	// Existing primitive array (repeatable).
 	body = map[string]any{"status": []any{"old"}}
-	setSearchCodeValue(body, "status", "new", "code", true, "")
+	setSearchCodeValue(body, "status", "new", "code", true, "", "")
 	if body["status"].([]any)[0] != "new" {
 		t.Fatalf("existing repeatable code = %v", body["status"])
 	}
 	// Coding type, absent -> coding map.
 	body = map[string]any{}
-	setSearchCodeValue(body, "connectionType", "dicom-wado-rs", "Coding", false, "http://sys")
+	setSearchCodeValue(body, "connectionType", "dicom-wado-rs", "Coding", false, "http://sys", "")
 	if body["connectionType"].(map[string]any)["code"] != "dicom-wado-rs" {
 		t.Fatalf("Coding = %v", body["connectionType"])
 	}
 	// CodeableConcept repeatable absent.
 	body = map[string]any{}
-	setSearchCodeValue(body, "type", "x", "CodeableConcept", true, "")
+	setSearchCodeValue(body, "type", "x", "CodeableConcept", true, "", "")
 	if body["type"].([]any)[0].(map[string]any)["coding"] == nil {
 		t.Fatalf("CodeableConcept repeatable = %v", body["type"])
 	}
 	// Empty array case.
 	body = map[string]any{"status": []any{}}
-	setSearchCodeValue(body, "status", "active", "code", true, "")
+	setSearchCodeValue(body, "status", "active", "code", true, "", "")
 	if body["status"].([]any)[0] != "active" {
 		t.Fatalf("empty array code = %v", body["status"])
 	}
 	// Existing string field.
 	body = map[string]any{"status": "old"}
-	setSearchCodeValue(body, "status", "new", "code", false, "")
+	setSearchCodeValue(body, "status", "new", "code", false, "", "")
 	if body["status"] != "new" {
 		t.Fatalf("existing string = %v", body["status"])
 	}
@@ -1208,14 +1302,14 @@ func TestSetSearchCodeValueBranches(t *testing.T) {
 	body = map[string]any{
 		"type": []any{map[string]any{"coding": []any{map[string]any{"code": "old"}}}},
 	}
-	setSearchCodeValue(body, "type", "new", "CodeableConcept", false, "")
+	setSearchCodeValue(body, "type", "new", "CodeableConcept", false, "", "")
 	codings := body["type"].([]any)[0].(map[string]any)["coding"].([]any)
 	if codings[0].(map[string]any)["code"] != "new" {
 		t.Fatalf("array of codings = %v", codings)
 	}
 	// Existing map with a "code" field directly (bare coding).
 	body = map[string]any{"type": map[string]any{"code": "old"}}
-	setSearchCodeValue(body, "type", "new", "Coding", false, "")
+	setSearchCodeValue(body, "type", "new", "Coding", false, "", "")
 	if body["type"].(map[string]any)["code"] != "new" {
 		t.Fatalf("bare coding = %v", body["type"])
 	}
@@ -1224,25 +1318,25 @@ func TestSetSearchCodeValueBranches(t *testing.T) {
 func TestSetFieldLeafForceBranches(t *testing.T) {
 	// Missing field -> array.
 	body := map[string]any{}
-	setFieldLeafForce(body, "identifier", "value", "x")
+	setFieldLeafForce(body, "Patient", "identifier", "", "value", "x", nil)
 	if body["identifier"].([]any)[0].(map[string]any)["value"] != "x" {
 		t.Fatalf("setFieldLeafForce(missing) = %v", body)
 	}
 	// Empty array -> replaced.
 	body = map[string]any{"identifier": []any{}}
-	setFieldLeafForce(body, "identifier", "value", "x")
+	setFieldLeafForce(body, "Patient", "identifier", "", "value", "x", nil)
 	if body["identifier"].([]any)[0].(map[string]any)["value"] != "x" {
 		t.Fatalf("setFieldLeafForce(empty array) = %v", body)
 	}
 	// Non-map array element -> replaced.
 	body = map[string]any{"identifier": []any{"str"}}
-	setFieldLeafForce(body, "identifier", "value", "x")
+	setFieldLeafForce(body, "Patient", "identifier", "", "value", "x", nil)
 	if body["identifier"].([]any)[0].(map[string]any)["value"] != "x" {
 		t.Fatalf("setFieldLeafForce(non-map) = %v", body)
 	}
 	// Existing map field with existing value -> forced.
 	body = map[string]any{"addr": map[string]any{"value": "old"}}
-	setFieldLeafForce(body, "addr", "value", "new")
+	setFieldLeafForce(body, "Patient", "addr", "", "value", "new", nil)
 	if body["addr"].(map[string]any)["value"] != "new" {
 		t.Fatalf("setFieldLeafForce(map) = %v", body)
 	}
@@ -1251,13 +1345,13 @@ func TestSetFieldLeafForceBranches(t *testing.T) {
 func TestSetFieldLeafAndForce(t *testing.T) {
 	// setFieldLeafForce overwrites.
 	body := map[string]any{"contact": []any{map[string]any{"city": "X"}}}
-	setFieldLeafForce(body, "contact", "city", "Y")
+	setFieldLeafForce(body, "Patient", "contact", "", "city", "Y", nil)
 	if body["contact"].([]any)[0].(map[string]any)["city"] != "Y" {
 		t.Fatalf("setFieldLeafForce = %v", body["contact"])
 	}
 	// setFieldLeafForce with a scalar map field.
 	body = map[string]any{"addr": map[string]any{"city": "X"}}
-	setFieldLeafForce(body, "addr", "city", "Y")
+	setFieldLeafForce(body, "Patient", "addr", "", "city", "Y", nil)
 	if body["addr"].(map[string]any)["city"] != "Y" {
 		t.Fatalf("setFieldLeafForce(map) = %v", body["addr"])
 	}

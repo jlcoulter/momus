@@ -84,6 +84,17 @@ func (b *fhirBuilder) SearchAcceptValue(req coverage.CoverageRequirement, code s
 		if bound, ok := resolveBoundCoding(def, b.reg); ok && bound.Code != "" {
 			return bound.Code
 		}
+		// The element's own bound value set may not be resolvable locally (e.g.
+		// an external, terminology-server-only value set); fall back to the
+		// richer node-based resolution, which also tries the package's own
+		// example instances. That keeps the search query consistent with what
+		// base generation already put on the provisioned seed, rather than an
+		// unrelated placeholder the server is certain to reject.
+		if node, ok := searchElementNode(req.ResourceType, elementPath, b.reg); ok {
+			if bound, ok := resolveBoundCodingForNode(node, b.reg); ok && bound.Code != "" {
+				return bound.Code
+			}
+		}
 		return "momus-search"
 	case "boolean":
 		return "true"
@@ -96,11 +107,16 @@ func (b *fhirBuilder) SearchAcceptValue(req coverage.CoverageRequirement, code s
 		// matches the provisioned seed's quantity.
 		return "123.45|http://unitsofmeasure.org|mmol"
 	case "Reference":
-		// A reference search value is "Type/id"; match the provisioned seed.
-		if t := firstTargetResourceType(def, b.reg); t != "" {
-			return t + "/" + coregen.SetupResourceID(t)
+		// A reference search value is "Type/id"; match the provisioned seed. When
+		// the element's target is abstract (e.g. Provenance.target -> Resource,
+		// which is never itself provisioned and rejected by servers as a target
+		// type), fall back to a concrete, always-provisioned type instead,
+		// mirroring referencePlaceholder's own fallback.
+		t := firstTargetResourceType(def, b.reg)
+		if t == "" {
+			t = "Organization"
 		}
-		return "momus-search"
+		return t + "/" + coregen.SetupResourceID(t)
 	default:
 		return "momus-search"
 	}
@@ -143,22 +159,26 @@ func compositeAcceptValue(b *fhirBuilder, req coverage.CoverageRequirement, code
 	}
 	parts := make([]string, 0, len(paths))
 	for _, path := range paths {
-		def, ok := searchElementDefinition(req.ResourceType, path, b.reg)
-		if !ok || def == nil {
+		node, ok := searchElementNode(req.ResourceType, path, b.reg)
+		if !ok || node == nil || node.Definition == nil {
 			parts = append(parts, "momus-search")
 			continue
 		}
-		parts = append(parts, elementSearchValue(def, b.reg))
+		parts = append(parts, elementSearchValue(node, b.reg))
 	}
 	return strings.Join(parts, "$")
 }
 
 // elementSearchValue returns a query value for a single composite component
 // element, matching how that element's search type is seeded.
-func elementSearchValue(def *model.ElementDefinition, reg *registry.Registry) string {
+func elementSearchValue(node *model.ElementNode, reg *registry.Registry) string {
+	def := node.Definition
 	switch primaryTypeCode(def) {
 	case "code", "Coding", "CodeableConcept":
 		if bound, ok := resolveBoundCoding(def, reg); ok && bound.Code != "" {
+			return bound.Code
+		}
+		if bound, ok := resolveBoundCodingForNode(node, reg); ok && bound.Code != "" {
 			return bound.Code
 		}
 		return "momus-search"
@@ -207,6 +227,16 @@ func searchValidNonMatchValue(paramType string) string {
 // searchElementDefinition resolves the element a search expression points at,
 // returning its ElementDefinition from the registry.
 func searchElementDefinition(resourceType, elementPath string, reg *registry.Registry) (*model.ElementDefinition, bool) {
+	node, ok := searchElementNode(resourceType, elementPath, reg)
+	if !ok {
+		return nil, false
+	}
+	return node.Definition, true
+}
+
+// searchElementNode resolves the element a search expression points at,
+// returning its ElementNode (definition plus children) from the registry.
+func searchElementNode(resourceType, elementPath string, reg *registry.Registry) (*model.ElementNode, bool) {
 	if reg == nil {
 		return nil, false
 	}
@@ -223,9 +253,10 @@ func searchElementDefinition(resourceType, elementPath string, reg *registry.Reg
 		}
 		for _, key := range keys {
 			if node, ok := resolved.Elements[key]; ok && node != nil && node.Definition != nil {
-				return node.Definition, true
+				return node, true
 			}
 		}
 	}
 	return nil, false
 }
+

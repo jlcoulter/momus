@@ -337,7 +337,7 @@ func TestSetNameLeafAndSetAddressLeaf(t *testing.T) {
 	}
 
 	body3 := map[string]any{}
-	setAddressLeaf(body3, "address", "momus-search")
+	setAddressLeaf(body3, "Patient", "address", "", "momus-search", nil)
 	addr := body3["address"].([]any)[0].(map[string]any)
 	if addr["text"] != "momus-search" {
 		t.Fatalf("address leaf = %v", addr)
